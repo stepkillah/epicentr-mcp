@@ -49,7 +49,7 @@ def main() -> None:
             return await server.shopping_list(a.items)
         if a.cmd == "refresh-categories":
             items = await server.catalog.load(force=True)
-            return {"categories": len(items)}
+            return {"categories": len(items), "products": await server.products.refresh()}
 
     print(json.dumps(asyncio.run(run()), ensure_ascii=False, indent=1))
 

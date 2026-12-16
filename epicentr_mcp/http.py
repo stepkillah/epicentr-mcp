@@ -71,10 +71,10 @@ class Client:
             )
         return self._client
 
-    async def get(self, url: str, *, allow_any_path: bool = False) -> str:
+    async def get(self, url: str, *, allow_any_path: bool = False, cache: bool = True) -> str:
         url = absolute(url) if allow_any_path else check_allowed(url)
         now = time.monotonic()
-        hit = self._cache.get(url)
+        hit = self._cache.get(url) if cache else None
         if hit and now - hit[0] < CACHE_TTL:
             return hit[1]
         async with self._lock:
@@ -92,7 +92,8 @@ class Client:
         # A redirect may land on a disallowed URL (e.g. search); don't use it.
         if not allow_any_path:
             check_allowed(str(resp.url))
-        self._cache[url] = (time.monotonic(), resp.text)
+        if cache:  # big sitemap files are parsed once and not kept in memory
+            self._cache[url] = (time.monotonic(), resp.text)
         return resp.text
 
 

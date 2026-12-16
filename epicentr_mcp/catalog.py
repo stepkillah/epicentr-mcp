@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .http import client
-from .text import CATEGORY_ALIASES, STOPWORDS, _stem, token_hit, tokens
+from .text import CATEGORY_ALIASES, STOPWORDS, _stem, aliases_for, token_hit, tokens
 
 SITEMAPS = [
     "https://epicentrk.ua/upload/sitemap/new/section/section.xml",
@@ -80,23 +80,42 @@ async def load(force: bool = False) -> list[dict]:
     return items
 
 
-def _split(url: str) -> tuple[list[str], list[str]]:
-    """Tokens of the category itself and of its filter part (after /fs/)."""
+def _split(url: str) -> tuple[list[str], list[str], list[str]]:
+    """Tokens of the category itself, of its filters (after /fs/) and of brand filters."""
     path = urlparse(url).path.strip("/").split("/")[1:]  # drop "shop"
     base = path[0] if path else ""
-    rest = [p for p in path[1:] if p != "fs"]
-    return tokens(base.replace("-", " ")), tokens(" ".join(rest).replace("-", " "))
+    filt: list[str] = []
+    brand: list[str] = []
+    for seg in path[1:]:
+        if seg == "fs":
+            continue
+        m = re.match(r"(?:brand|brend)-(.+)", seg)
+        if m:
+            brand += tokens(m.group(1).replace("-", " "))
+        else:
+            filt += tokens(seg.replace("-", " "))
+    return tokens(base.replace("-", " ")), filt, brand
 
 
 _ADJ_ENDINGS = ("yy", "iy", "oy", "aya", "yaya", "oe", "ee", "ye", "ie", "uyu", "ogo", "ym", "na", "ne", "ni")
 
-_split_cache: dict[str, tuple[list[str], list[str]]] = {}
+_split_cache: dict[str, tuple[list[str], list[str], list[str]]] = {}
 
 
 def _hit(q: str, cand: list[str]) -> bool:
     if token_hit(q, cand):
         return True
-    return any(token_hit(a, cand) for a in CATEGORY_ALIASES.get(q, ()))
+    return any(token_hit(a, cand) for a in aliases_for(q))
+
+
+def covered_by(url: str, q: list[str]) -> set[str]:
+    """Query words the category page itself already guarantees (its name and filters)."""
+    base, filt, brand = _split(absolute_path(url))
+    return {t for t in q if _hit(t, base + filt) or t in brand}
+
+
+def absolute_path(url: str) -> str:
+    return url.split("?")[0]
 
 
 def rank(query: str, items: list[dict], limit: int = 5) -> list[dict]:
@@ -108,7 +127,7 @@ def rank(query: str, items: list[dict], limit: int = 5) -> list[dict]:
     words = [t for t in q if not t[0].isdigit()]
     # "черный провод": the thing is the noun, not the adjective before it.
     nouns = [t for t in words if not t.endswith(_ADJ_ENDINGS)] or words
-    stems = {_stem(a) for t in nouns for a in (t, *CATEGORY_ALIASES.get(t, ()))}
+    stems = {_stem(a) for t in nouns for a in (t, *aliases_for(t))}
     ranked = []
     for item in items:
         url = item["url"]
@@ -117,7 +136,9 @@ def rank(query: str, items: list[dict], limit: int = 5) -> list[dict]:
         sp = _split_cache.get(url)
         if sp is None:
             sp = _split_cache[url] = _split(url)
-        base, filt = sp
+        base, filt, brand = sp
+        if "bez" in filt and "bez" not in q:
+            continue  # "розетка с заземлением" must not pick the "без заземления" filter
         base_hit = [t for t in q if _hit(t, base)]
         # The category itself must be about one of the query's words. Without
         # this, "винт с потайной головкой" lands in anchors because a *filter*
@@ -127,12 +148,20 @@ def rank(query: str, items: list[dict], limit: int = 5) -> list[dict]:
         if not base_hit:
             continue
         filt_hit = [t for t in q if t not in base_hit and _hit(t, filt)]
+        # Brands match exactly: "по металлу" is not the brand Metalvis.
+        filt_hit += [t for t in q if t not in base_hit and t not in filt_hit and t in brand]
         if "diametr" in filt:
             filt_hit += [t for t in extra if t in filt]
         s = (len(base_hit) + len(filt_hit)) / len(q) + 0.5 * len(base_hit) / len(q)
-        if nouns and token_hit(nouns[0], base):  # a direct hit, not an alias
+        # A direct hit or the same word in a Ukrainian slug ("hvynty"), but not
+        # a looser synonym ("винт" -> "болт").
+        n0 = nouns[0] if nouns else None
+        if n0 and (
+            token_hit(n0, base)
+            or any(token_hit(a, base) for a in aliases_for(n0) if a not in CATEGORY_ALIASES.get(n0, ()))
+        ):
             s += 0.3  # the first word is usually the thing itself
-        cat = [t for t in base + filt if t not in STOPWORDS]
+        cat = [t for t in base + filt + brand if t not in STOPWORDS]
         if cat:
             # Prefer pages whose own words are mostly covered by the query
             # (shurupy/fs/tip-shurup-po-derevu beats a long unrelated filter page).

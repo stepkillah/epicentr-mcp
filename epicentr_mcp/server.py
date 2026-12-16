@@ -14,7 +14,7 @@ try:  # mcp 2.x
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP
 
-from . import catalog
+from . import catalog, products
 from .http import Blocked, absolute, client
 from .parse import parse_listing, parse_product
 from .stock import store_availability
@@ -25,7 +25,7 @@ DEFAULT_STORE = os.environ.get("EPICENTR_STORE", "Бальзака")
 mcp = FastMCP(
     "epicentr",
     instructions=(
-        "Look up products on epicentrk.ua (Epicentr K, Ukraine). Typical flow: "
+        "Look up products on epicentrk.ua (Epicentr K, Ukraine). Write every query in Russian. Typical flow: "
         "shopping_list([...]) or find(query) -> pick items -> product(url) for details -> "
         "stock(url) for a specific Kyiv store. Prices are in UAH; 'unit' is what the price is per "
         "(уп. = pack, шт = piece). These tools only read public pages; the user adds items "
@@ -47,50 +47,116 @@ def _base(url: str) -> str:
 async def _ranked_page(q: list[str], url: str, page: int) -> list[dict]:
     html = await client.get(_page_url(url, page))
     items = parse_listing(html)
+    # Words the page already guarantees (a "material: metal" filter, the
+    # category name) don't have to be repeated in every product name.
+    given = catalog.covered_by(url, q)
+    rest = [t for t in q if t not in given]
     for it in items:
-        it["_s"] = score(q, it["name"], aliases=True)
+        it["_s"] = (len(given) + score(rest, it["name"], aliases=True) * len(rest)) / len(q) if q else 0.0
     items.sort(key=lambda it: -it["_s"])
     return items
+
+
+GOOD = 0.75  # share of query words a product must match to stop looking further
+MAX_FETCHES = 3  # per query, with the 2 s pause between requests
+
+
+async def _from_index(q: list[str], hits: list[dict], have: set[str], n: int) -> list[dict]:
+    """Open the best product-index hits and turn them into result items."""
+    out = []
+    for h in hits:
+        if len(out) >= n:
+            break
+        if h["url"] in have:
+            continue
+        try:
+            d = parse_product(await client.get(h["url"]), h["url"])
+        except Exception:
+            continue
+        if not d.get("name"):
+            continue
+        it = {k: d[k] for k in ("name", "price", "unit", "avail") if k in d}
+        it["url"] = h["url"]
+        it["via"] = "product index"
+        # The URL can carry a word the title lacks (and the other way round).
+        it["_s"] = max(score(q, d["name"], aliases=True), h["score"])
+        out.append(it)
+    return out
 
 
 async def _find(query: str, category_url: str | None, limit: int, page: int) -> dict:
     q = tokens(query)
     cats: list[dict] = []
+    index_hits: list[dict] = []
+    chosen: str | None = None
+    items: list[dict] = []
     if category_url:
         chosen = absolute(category_url)
         items = await _ranked_page(q, chosen, page)
     else:
         cats = await catalog.match(query, limit=12)
-        if not cats:
-            return {"query": query, "items": [], "note": "no matching category; pass category_url"}
-        # The best-looking category can still be the wrong shelf, so check what
-        # is actually on the page: if nothing there matches well, look at up to
-        # two more candidates (preferring other categories) and keep the best.
-        first = cats[0]["url"]
-        whole = f"https://epicentrk.ua/shop/{_base(first)}/"  # the category without filters
-        order = [first]
-        if whole != first:
-            order.append(whole)
-        order += [c["url"] for c in cats[1:] if _base(c["url"]) != _base(first)][:1]
-        order += [c["url"] for c in cats[1:] if c["url"] not in order][: 3 - len(order)]
-        best: tuple[float, str, list[dict]] | None = None
-        for u in order[:3]:
-            try:
-                its = await _ranked_page(q, u, page)
-            except Blocked:
-                raise
-            except Exception:
-                if best is None and u == order[:3][-1]:
-                    raise
-                continue
-            top = its[0]["_s"] if its else -1.0
-            if best is None or top > best[0]:
-                best = (top, u, its)
-            if top >= 0.75:
-                break
-        if best is None:
-            return {"query": query, "items": [], "note": "could not read any candidate category page"}
-        _, chosen, items = best
+        if page == 1 and await products.ready(wait=3.0):
+            index_hits = await products.search(query, limit=6)
+        idx_best = index_hits[0]["score"] if index_hits else 0.0
+        if not cats and not index_hits:
+            return {
+                "query": query,
+                "items": [],
+                "note": "nothing found. Retry with the plain Russian name of the item, or pass category_url",
+            }
+        fetches = 0
+        top = -1.0
+        first = cats[0]["url"] if cats else None
+        if first:
+            items = await _ranked_page(q, first, page)
+            chosen = first
+            fetches += 1
+            top = items[0]["_s"] if items else -1.0
+
+        worded = [h for h in index_hits if h["words_share"] >= 0.66]
+        if idx_best >= GOOD and idx_best > top + 0.01:
+            # The catalogue has a product whose URL matches better than anything
+            # on the shelf we looked at: a specific model, or another shelf.
+            best_hits = [h for h in index_hits if h["score"] >= idx_best - 0.01]
+            got = await _from_index(q, best_hits, {it["url"] for it in items}, min(2, MAX_FETCHES - fetches))
+            fetches += len(got)
+            items = sorted(got + items, key=lambda it: -it["_s"])
+        elif top < GOOD:
+            # Wrong shelf? Look at one other candidate category...
+            if first:
+                whole = f"https://epicentrk.ua/shop/{_base(first)}/"  # the category without filters
+                alt = next((c["url"] for c in cats[1:] if _base(c["url"]) != _base(first)), None)
+                if alt is None and whole != first:
+                    alt = whole
+                if alt:
+                    try:
+                        its = await _ranked_page(q, alt, page)
+                        fetches += 1
+                        if its and its[0]["_s"] > top:
+                            top, chosen, items = its[0]["_s"], alt, its
+                    except Blocked:
+                        raise
+                    except Exception:
+                        pass
+            if top < GOOD and worded and fetches < MAX_FETCHES:
+                # ...then at a product that has the query's words in its URL but
+                # sits on some other shelf (a damper tape under car goods)...
+                got = await _from_index(q, worded, {it["url"] for it in items}, 1)
+                fetches += len(got)
+                items = sorted(got + items, key=lambda it: -it["_s"])
+                top = items[0]["_s"] if items else top
+            if 0 <= top < GOOD and fetches < MAX_FETCHES and page == 1 and chosen and len(items) >= 8:
+                # ...then at the next page of the better shelf.
+                try:
+                    more = await _ranked_page(q, chosen, 2)
+                except Exception:
+                    more = []
+                seen = {it["url"] for it in items}
+                for it in more:
+                    if it["url"] not in seen:
+                        it["page"] = 2
+                        items.append(it)
+                items.sort(key=lambda it: -it["_s"])
 
     out = []
     for it in items[:limit]:
@@ -100,22 +166,25 @@ async def _find(query: str, category_url: str | None, limit: int, page: int) -> 
     for it in items[limit:]:
         it.pop("_s", None)
 
-    result = {
-        "query": query,
-        "category": chosen,
-        "page": page,
-        "items": out,
-        "total_on_page": len(items),
-    }
+    result = {"query": query, "page": page, "items": out, "total_on_page": len(items)}
+    if chosen:
+        result["category"] = chosen
     others = [c["url"] for c in cats if c["url"] != chosen][:4]
     if others:
         result["other_categories"] = others
+    best = out[0]["match"] if out else 0.0
+    if best < 1.0 and index_hits:
+        shown = {it["url"] for it in out}
+        extra = [{"url": h["url"], "words": h["words"]} for h in index_hits if h["url"] not in shown][:4]
+        if extra:
+            # Same words in the product URL, maybe on a shelf we did not open.
+            result["also_in_catalog"] = extra
     if not items:
         result["note"] = "no products parsed from this page; try other_categories or product(url)"
-    elif out and out[0]["match"] < 0.75:
+    elif best < GOOD:
         result["note"] = (
             "weak matches: this page may be the wrong shelf or the item is on a later page; "
-            "try other_categories, page=2 or a simpler query"
+            "try product(url) on also_in_catalog, other_categories, page=2 or a simpler query"
         )
     return result
 
@@ -129,9 +198,14 @@ async def find(query: str, category_url: str | None = None, limit: int = 8, page
     (up to ~40) and returns the best matches by name. Pass category_url to
     search a specific category page instead; page=2.. for more products.
     Each item: name, price (UAH), unit, avail, url, match (0..1).
+    A specific model or article number ("угломер NEO 72-225") is also looked up
+    in an index of all the shop's own products; 'also_in_catalog' lists more
+    products whose URL matches the query (open one with product(url)).
 
-    Russian queries work best (category names on the site are Russian); common
-    Ukrainian hardware words are translated. Put the item first: "винт M4x20".
+    ALWAYS write the query in Russian, whatever language the user speaks: the
+    site's category names are Russian and only a few Ukrainian words are
+    translated. Put the item first, then size/type/brand: "винт M3x16 потай",
+    "сверло по металлу 2,5", "розетка с заземлением". Colour is rarely in names.
     'avail' is site-wide (can be ordered at all), NOT stock in the user's store:
     use stock(url) for that.
     """
@@ -151,6 +225,7 @@ async def categories(query: str, limit: int = 8) -> list[dict]:
 async def shopping_list(items: list[str], per_item: int = 3) -> list[dict]:
     """Run find() for each line of a shopping list and keep the top matches per line.
 
+    Write each line in Russian, item first.
     Example: ["шуруп по дереву 4х50", "клей ПВА 1 кг", "малярная лента 48 мм"].
     Requests go one by one with a pause between them, so a long list takes a while.
     """
