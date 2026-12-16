@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .http import client
-from .text import STOPWORDS, score, tokens
+from .text import CATEGORY_ALIASES, STOPWORDS, _stem, token_hit, tokens
 
 SITEMAPS = [
     "https://epicentrk.ua/upload/sitemap/new/section/section.xml",
@@ -80,20 +80,70 @@ async def load(force: bool = False) -> list[dict]:
     return items
 
 
-async def match(query: str, limit: int = 5) -> list[dict]:
-    """Best category/filter pages for a free-text query."""
+def _split(url: str) -> tuple[list[str], list[str]]:
+    """Tokens of the category itself and of its filter part (after /fs/)."""
+    path = urlparse(url).path.strip("/").split("/")[1:]  # drop "shop"
+    base = path[0] if path else ""
+    rest = [p for p in path[1:] if p != "fs"]
+    return tokens(base.replace("-", " ")), tokens(" ".join(rest).replace("-", " "))
+
+
+_ADJ_ENDINGS = ("yy", "iy", "oy", "aya", "yaya", "oe", "ee", "ye", "ie", "uyu", "ogo", "ym", "na", "ne", "ni")
+
+_split_cache: dict[str, tuple[list[str], list[str]]] = {}
+
+
+def _hit(q: str, cand: list[str]) -> bool:
+    if token_hit(q, cand):
+        return True
+    return any(token_hit(a, cand) for a in CATEGORY_ALIASES.get(q, ()))
+
+
+def rank(query: str, items: list[dict], limit: int = 5) -> list[dict]:
     q = tokens(query)
     if not q:
         return []
+    # "4x20" can't match a filter like diametr-4, so offer its first number too.
+    extra = [t.split("x")[0] for t in q if "x" in t and t[0].isdigit()]
+    words = [t for t in q if not t[0].isdigit()]
+    # "черный провод": the thing is the noun, not the adjective before it.
+    nouns = [t for t in words if not t.endswith(_ADJ_ENDINGS)] or words
+    stems = {_stem(a) for t in nouns for a in (t, *CATEGORY_ALIASES.get(t, ()))}
     ranked = []
-    for item in await load():
-        s = score(q, item["label"])
-        if s <= 0:
+    for item in items:
+        url = item["url"]
+        if stems and not any(st in url for st in stems):
+            continue  # cheap pre-filter before tokenising 120k URLs
+        sp = _split_cache.get(url)
+        if sp is None:
+            sp = _split_cache[url] = _split(url)
+        base, filt = sp
+        base_hit = [t for t in q if _hit(t, base)]
+        # The category itself must be about one of the query's words. Without
+        # this, "винт с потайной головкой" lands in anchors because a *filter*
+        # there is called "потайная головка".
+        if nouns and not any(t in base_hit for t in nouns):
             continue
-        cat_tokens = [t for t in item["tokens"] if t not in STOPWORDS]
-        # Prefer pages whose own words are mostly covered by the query
-        # (shurupy/fs/tip-shurup-po-derevu beats a long unrelated filter page).
-        coverage = score(cat_tokens, query) if cat_tokens else 0
-        ranked.append((s + 0.4 * coverage, item))
+        if not base_hit:
+            continue
+        filt_hit = [t for t in q if t not in base_hit and _hit(t, filt)]
+        if "diametr" in filt:
+            filt_hit += [t for t in extra if t in filt]
+        s = (len(base_hit) + len(filt_hit)) / len(q) + 0.5 * len(base_hit) / len(q)
+        if nouns and token_hit(nouns[0], base):  # a direct hit, not an alias
+            s += 0.3  # the first word is usually the thing itself
+        cat = [t for t in base + filt if t not in STOPWORDS]
+        if cat:
+            # Prefer pages whose own words are mostly covered by the query
+            # (shurupy/fs/tip-shurup-po-derevu beats a long unrelated filter page).
+            qx = q + (extra if "diametr" in filt else []) + ["diametr"]
+            covered = sum(1 for c in cat if token_hit(c, qx) or any(_hit(t, [c]) for t in qx))
+            s += 0.4 * covered / len(cat)
+        ranked.append((s, item))
     ranked.sort(key=lambda r: (-r[0], len(r[1]["url"])))
     return [{"url": it["url"], "label": it["label"], "score": round(sc, 2)} for sc, it in ranked[:limit]]
+
+
+async def match(query: str, limit: int = 5) -> list[dict]:
+    """Best category/filter pages for a free-text query."""
+    return rank(query, await load(), limit)

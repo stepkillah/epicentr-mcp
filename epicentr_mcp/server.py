@@ -39,22 +39,59 @@ def _page_url(category_url: str, page: int) -> str:
     return url if page <= 1 else f"{url}?PAGEN_1={page}"
 
 
+def _base(url: str) -> str:
+    parts = urlparse(url).path.strip("/").split("/")
+    return parts[1] if len(parts) > 1 else ""
+
+
+async def _ranked_page(q: list[str], url: str, page: int) -> list[dict]:
+    html = await client.get(_page_url(url, page))
+    items = parse_listing(html)
+    for it in items:
+        it["_s"] = score(q, it["name"], aliases=True)
+    items.sort(key=lambda it: -it["_s"])
+    return items
+
+
 async def _find(query: str, category_url: str | None, limit: int, page: int) -> dict:
     q = tokens(query)
     cats: list[dict] = []
     if category_url:
         chosen = absolute(category_url)
+        items = await _ranked_page(q, chosen, page)
     else:
-        cats = await catalog.match(query, limit=4)
+        cats = await catalog.match(query, limit=12)
         if not cats:
             return {"query": query, "items": [], "note": "no matching category; pass category_url"}
-        chosen = cats[0]["url"]
+        # The best-looking category can still be the wrong shelf, so check what
+        # is actually on the page: if nothing there matches well, look at up to
+        # two more candidates (preferring other categories) and keep the best.
+        first = cats[0]["url"]
+        whole = f"https://epicentrk.ua/shop/{_base(first)}/"  # the category without filters
+        order = [first]
+        if whole != first:
+            order.append(whole)
+        order += [c["url"] for c in cats[1:] if _base(c["url"]) != _base(first)][:1]
+        order += [c["url"] for c in cats[1:] if c["url"] not in order][: 3 - len(order)]
+        best: tuple[float, str, list[dict]] | None = None
+        for u in order[:3]:
+            try:
+                its = await _ranked_page(q, u, page)
+            except Blocked:
+                raise
+            except Exception:
+                if best is None and u == order[:3][-1]:
+                    raise
+                continue
+            top = its[0]["_s"] if its else -1.0
+            if best is None or top > best[0]:
+                best = (top, u, its)
+            if top >= 0.75:
+                break
+        if best is None:
+            return {"query": query, "items": [], "note": "could not read any candidate category page"}
+        _, chosen, items = best
 
-    html = await client.get(_page_url(chosen, page))
-    items = parse_listing(html)
-    for it in items:
-        it["_s"] = score(q, it["name"])
-    items.sort(key=lambda it: -it["_s"])
     out = []
     for it in items[:limit]:
         s = it.pop("_s")
@@ -70,10 +107,16 @@ async def _find(query: str, category_url: str | None, limit: int, page: int) -> 
         "items": out,
         "total_on_page": len(items),
     }
-    if cats[1:]:
-        result["other_categories"] = [c["url"] for c in cats[1:]]
+    others = [c["url"] for c in cats if c["url"] != chosen][:4]
+    if others:
+        result["other_categories"] = others
     if not items:
         result["note"] = "no products parsed from this page; try other_categories or product(url)"
+    elif out and out[0]["match"] < 0.75:
+        result["note"] = (
+            "weak matches: this page may be the wrong shelf or the item is on a later page; "
+            "try other_categories, page=2 or a simpler query"
+        )
     return result
 
 
@@ -86,6 +129,11 @@ async def find(query: str, category_url: str | None = None, limit: int = 8, page
     (up to ~40) and returns the best matches by name. Pass category_url to
     search a specific category page instead; page=2.. for more products.
     Each item: name, price (UAH), unit, avail, url, match (0..1).
+
+    Russian queries work best (category names on the site are Russian); common
+    Ukrainian hardware words are translated. Put the item first: "винт M4x20".
+    'avail' is site-wide (can be ordered at all), NOT stock in the user's store:
+    use stock(url) for that.
     """
     try:
         return await _find(query, category_url, max(1, min(limit, 40)), max(1, page))
@@ -133,7 +181,12 @@ async def product(url: str) -> dict:
 async def stock(url: str, store: str = DEFAULT_STORE) -> dict:
     """Pickup availability of a product at a specific store (part of the address, e.g. 'Бальзака',
     'Братиславская'). Opens the page in a headless browser because the store list is loaded by
-    JavaScript, so it is slower (~10-20 s). Returns matching pickup points with when it can be picked up.
+    JavaScript, so it is slower (~10-20 s). Returns matching pickup points with when it can be picked up
+    and, for stores, how many are on the shelf (in_store).
+
+    Calls run one at a time, so check several products one after another, not in parallel.
+    The site lists only the points where this product can be picked up: an empty result means
+    the product is not offered at that store (or the store's address is spelled differently).
     """
     try:
         return await store_availability(url, store)

@@ -49,6 +49,9 @@ _EMPTY_RE = re.compile(r"ничего не найдено|нічого не зн
 _QTY_RE = re.compile(r"^в (?:магазине|магазині)\s+(.{1,30})$", re.IGNORECASE)
 
 
+_lock = asyncio.Lock()
+
+
 def parse_points(text: str) -> list[dict]:
     m = _HEADER_RE.search(text)
     if m:
@@ -90,7 +93,9 @@ async def store_availability(url: str, store: str, limit: int = 5, headless: boo
             "fix": "pip install 'epicentr-mcp[stock]' && playwright install chromium",
         }
 
-    async with async_playwright() as p:
+    # One headless browser at a time: several at once starve each other and
+    # every call times out.
+    async with _lock, async_playwright() as p:
         browser = await p.chromium.launch(headless=headless)
         try:
             page = await browser.new_page(locale="ru-UA")
@@ -128,9 +133,20 @@ async def store_availability(url: str, store: str, limit: int = 5, headless: boo
 
     cards = parse_points(text)
     matched = [c for c in cards if needle in c.get("address", "").lower()]
-    return {
-        "url": url,
-        "store_query": store,
-        "matches": matched[:limit],
-        "note": None if matched else f"no pickup point matching '{store}' in the list ({len(cards)} cards read)",
-    }
+    out = {"url": url, "store_query": store, "matches": matched[:limit]}
+    if matched:
+        return out
+    if _EMPTY_RE.search(text):
+        out["available"] = False
+        out["note"] = (
+            f"the site lists no pickup point matching '{store}' for this product. "
+            "It lists only points where the product can be picked up, so it is not offered there "
+            "(or the address is spelled differently: try another part of it)"
+        )
+    else:
+        out["note"] = (
+            f"could not apply the store filter ({len(cards)} cards read, none match '{store}'); "
+            "the result is unreliable, try again"
+        )
+        out["error"] = "store list not read reliably"
+    return out

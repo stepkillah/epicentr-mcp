@@ -26,6 +26,62 @@ STOPWORDS = {
     "fs", "shop", "ua", "tip",
 }
 
+# Category slugs and product names on the pages we read are Russian, so a
+# Ukrainian query ("кутник монтажний") would match nothing but stray words.
+# Map the most common hardware words by their stem (prefix match).
+_UK_RU = {
+    "кутник": "уголок", "кутов": "уголок", "гвинт": "винт", "провід": "провод",
+    "дріт": "проволока", "стрічк": "лента", "цвях": "гвоздь", "фарб": "краска",
+    "свердл": "сверло", "викрутк": "отвертка", "ключ": "ключ", "шайб": "шайба",
+    "гайк": "гайка", "болт": "болт", "шуруп": "шуруп", "саморіз": "саморез",
+    "дюбел": "дюбель", "клей": "клей", "плівк": "пленка", "труб": "труба",
+    "дошк": "доска", "брус": "брус", "цегл": "кирпич", "плитк": "плитка",
+    "шпаклівк": "шпаклевка", "штукатурк": "штукатурка", "ґрунтовк": "грунтовка",
+    "грунтовк": "грунтовка", "пензл": "кисть", "пензел": "кисть", "валик": "валик",
+    "щітк": "щетка", "ліхтар": "фонарь", "лампочк": "лампа", "вимикач": "выключатель",
+    "розетк": "розетка", "подовжувач": "удлинитель", "дрил": "дрель", "молот": "молоток",
+    "пилк": "пила", "ножиц": "ножницы", "рукавиц": "перчатки", "рукавичк": "перчатки",
+    "мішк": "мешок", "мішок": "мешок", "відр": "ведро", "драбин": "лестница",
+    "замок": "замок", "завіс": "петля", "петл": "петля", "ручк": "ручка",
+    "герметик": "герметик", "піна": "пена", "піни": "пена", "ізоляц": "изоляция",
+    "утеплювач": "утеплитель", "сітк": "сетка", "ланцюг": "цепь", "мотузк": "веревка",
+    "хомут": "хомут", "кріплен": "крепление", "кріпильн": "крепежный",
+    "монтажн": "монтажный", "металев": "металлический", "дерев'ян": "деревянный",
+    "деревян": "деревянный", "пластиков": "пластиковый", "малярн": "малярный",
+    "будівельн": "строительный", "меблев": "мебельный", "збільшен": "увеличенная",
+    "потайн": "потайной", "головк": "головка", "чорн": "черный", "біл": "белый",
+    "червон": "красный", "жовт": "желтый", "зелен": "зеленый", "синій": "синий",
+    "сір": "серый", "дерев": "дерево", "демпферн": "демпферный",
+}
+_UK_KEYS = sorted(_UK_RU, key=len, reverse=True)
+_WORD_RE = re.compile(r"[а-яёіїєґ'’ʼ]+", re.IGNORECASE)
+
+# Words the site files under another name (used for picking a category only).
+CATEGORY_ALIASES = {
+    "vint": ["bolt"], "samorez": ["shurup"], "provod": ["kabel"], "kabel": ["provod"],
+    "skotch": ["lenta"], "montazhnyy": ["krepezhnyy"],
+}
+
+
+def _uk_to_ru_word(m: re.Match) -> str:
+    w = m.group(0)
+    lw = w.lower().replace("’", "'").replace("ʼ", "'")
+    if not any(ch in lw for ch in "іїєґ'") and lw not in _UK_RU:
+        # Cheap guard: most Russian words pass through untouched.
+        for k in _UK_KEYS:
+            if lw.startswith(k) and _UK_RU[k][:3] != lw[:3]:
+                return _UK_RU[k]
+        return w
+    for k in _UK_KEYS:
+        if lw.startswith(k):
+            return _UK_RU[k]
+    return w
+
+
+def uk_to_ru(text: str) -> str:
+    return _WORD_RE.sub(_uk_to_ru_word, text)
+
+
 _DIM_RE = re.compile(r"(\d)\s*[xх×*]\s*(\d)", re.IGNORECASE)
 _DEC_ZERO_RE = re.compile(r"(\d+)[.,]0+(?!\d)")
 _DEC_RE = re.compile(r"(\d+),(\d+)")
@@ -40,7 +96,7 @@ def translit(text: str) -> str:
 
 def normalise(text: str) -> str:
     """Lower-case, unify dimensions (4,0х50 -> 4x50) and transliterate."""
-    t = text.lower()
+    t = uk_to_ru(text.lower())
     t = _DEC_ZERO_RE.sub(r"\1", t)  # 4,0 -> 4
     t = _DEC_RE.sub(r"\1.\2", t)  # 3,5 -> 3.5
     t = _DIM_RE.sub(r"\1x\2", t)  # 4 х 50 -> 4x50
@@ -65,16 +121,25 @@ def _stem(word: str) -> str:
 
 
 def token_hit(q: str, candidates: list[str]) -> bool:
-    if q[0].isdigit():
+    if q[0].isdigit() or len(q) <= 3:
+        # Numbers and short codes must match exactly: "пв" is not "пвс".
         return q in candidates
     s = _stem(q)
     return any(c.startswith(s) or (len(c) >= 4 and q.startswith(_stem(c))) for c in candidates)
 
 
-def score(query_tokens: list[str], text: str) -> float:
-    """Share of query tokens found in text (0..1)."""
+def score(query_tokens: list[str], text: str, aliases: bool = False) -> float:
+    """Share of query tokens found in text (0..1).
+
+    With aliases=True a word also counts when the site's name for the same
+    thing is there (the site sells machine screws, "винт", as "болт").
+    """
     if not query_tokens:
         return 0.0
     cand = tokens(text)
-    hits = sum(1 for q in query_tokens if token_hit(q, cand))
+    hits = sum(
+        1 for q in query_tokens
+        if token_hit(q, cand)
+        or (aliases and any(token_hit(a, cand) for a in CATEGORY_ALIASES.get(q, ())))
+    )
     return hits / len(query_tokens)

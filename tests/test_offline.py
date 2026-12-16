@@ -5,6 +5,7 @@ import pytest
 from epicentr_mcp.http import Blocked, check_allowed
 from epicentr_mcp.parse import parse_listing, parse_product
 from epicentr_mcp.stock import parse_points
+from epicentr_mcp.catalog import rank
 from epicentr_mcp.text import score, tokens
 
 LISTING = """
@@ -111,3 +112,52 @@ def test_blocked(url):
 def test_allowed():
     check_allowed("/shop/shurupy/fs/tip-shurup-po-derevu/")
     check_allowed("https://epicentrk.ua/shop/shurupy/?PAGEN_1=2")
+
+
+CATS = [{"url": "https://epicentrk.ua/shop/" + u, "label": u} for u in (
+    "kley-montazhnyy/", "ugolki-krepezhnye/", "ugolki-krepezhnye/fs/material-metal/",
+    "ankery/fs/tip-golovki-potaynaya/", "bolty/", "bolty/fs/diametr-4/",
+    "bolty-hbts/fs/marka-bmw/model-4/", "kabel-i-provod/", "kabel-i-provod/fs/typ-kabeliu-pv-3/",
+    "chernyy-prokat/", "kabeli/", "shurupy/", "shurupy/fs/tip-shurup-po-derevu/",
+)]
+
+
+def _top(query):
+    r = rank(query, CATS)
+    return r[0]["url"].split("/shop/")[1] if r else None
+
+
+def test_category_needs_the_item_word_not_just_an_adjective():
+    # "монтажный" alone must not send a bracket to mounting glue,
+    # and a filter named "потайная головка" must not send a screw to anchors.
+    assert _top("уголок монтажный металлический") == "ugolki-krepezhnye/fs/material-metal/"
+    assert _top("винт M3×16 с потайной головкой").startswith("bolty/")
+    assert _top("черный провод 1.5") == "kabel-i-provod/"
+
+
+def test_category_ukrainian_query():
+    assert _top("кутник монтажний металевий").startswith("ugolki-krepezhnye/")
+    assert _top("провід ПВ-3 чорний") == "kabel-i-provod/fs/typ-kabeliu-pv-3/"
+    assert _top("гвинт M4×20") == "bolty/fs/diametr-4/"
+
+
+def test_category_still_prefers_specific_filter():
+    assert _top("шуруп по дереву 4х50") == "shurupy/fs/tip-shurup-po-derevu/"
+
+
+def test_score_alias_bolt_for_vint():
+    q = tokens("винт M4×20")
+    name = "Болт метрический 4х20 мм DIN 912 15 шт."
+    assert score(q, name) == 0.5
+    assert score(q, name, aliases=True) == 1.0
+
+
+def test_parse_points_in_store_quantity():
+    cards = parse_points(
+        "Выберите точку выдачи\nКиев, ул. Оноре де Бальзака, 65/1\nТорговый центр\n"
+        "завтра после 11:00\n10км\nв магазине 35\xa0шт.\n"
+    )
+    assert cards == [{
+        "address": "Киев, ул. Оноре де Бальзака, 65/1", "type": "Торговый центр",
+        "when": "завтра после 11:00", "distance": "10км", "in_store": "35 шт.",
+    }]
