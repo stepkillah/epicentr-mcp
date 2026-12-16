@@ -45,6 +45,8 @@ _WHEN_RE = re.compile(
     re.IGNORECASE,
 )
 _DIST_RE = re.compile(r"^\d+(?:[.,]\d+)?\s*км$")
+_EMPTY_RE = re.compile(r"ничего не найдено|нічого не знайдено", re.IGNORECASE)
+_QTY_RE = re.compile(r"^в (?:магазине|магазині)\s+(.{1,30})$", re.IGNORECASE)
 
 
 def parse_points(text: str) -> list[dict]:
@@ -65,6 +67,8 @@ def parse_points(text: str) -> list[dict]:
             continue
         if _DIST_RE.match(line):
             cur["distance"] = line
+        elif _QTY_RE.match(line):
+            cur["in_store"] = _QTY_RE.match(line).group(1).replace("\xa0", " ")
         elif "when" not in cur and _WHEN_RE.search(line):
             cur["when"] = line
         elif "type" not in cur and len(line) < 40:
@@ -94,19 +98,35 @@ async def store_availability(url: str, store: str, limit: int = 5, headless: boo
             tab = page.get_by_text(re.compile(r"Наличие товара в магазинах|Наявність товару в магазинах"))
             await tab.first.click(timeout=15000)
             await page.get_by_text(_HEADER_RE).first.wait_for(timeout=20000)
+            # Cards load a moment after the popup opens; a filter typed before
+            # that is silently dropped, so wait for the first distance label.
+            try:
+                await page.get_by_text(_DIST_RE).first.wait_for(timeout=15000)
+            except Exception:
+                pass
             # The popup has its own search box, rendered after the header one.
             box = page.get_by_placeholder(re.compile(r"^(Поиск|Пошук)$")).last
-            try:
-                await box.fill(store, timeout=5000)
-            except Exception:
-                pass  # no filter box: we'll filter the cards ourselves
-            await asyncio.sleep(2.0)
-            text = await page.evaluate(_DEEP_TEXT_JS)
+            needle = store.lower().strip()
+            text = ""
+            # The list re-renders once or twice while it loads and drops the
+            # filter, so retype it until the list really shows the filtered state.
+            for _ in range(5):
+                try:
+                    await box.fill("", timeout=5000)
+                    await box.fill(store, timeout=5000)
+                except Exception:
+                    pass  # no filter box: we'll filter the cards ourselves
+                await asyncio.sleep(2.0)
+                text = await page.evaluate(_DEEP_TEXT_JS)
+                shown = parse_points(text)
+                if _EMPTY_RE.search(text) or (
+                    shown and all(needle in c["address"].lower() for c in shown)
+                ):
+                    break
         finally:
             await browser.close()
 
     cards = parse_points(text)
-    needle = store.lower().strip()
     matched = [c for c in cards if needle in c.get("address", "").lower()]
     return {
         "url": url,
